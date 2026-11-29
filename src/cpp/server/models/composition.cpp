@@ -230,8 +230,17 @@ void populate_model_metadata(ModelInfo& info, const ModelArtifactStore& artifact
     if (artifacts.download_policy(info) == backends::DownloadPolicy::None) {
         return;
     }
-    info.max_context_window = 0;
-    if (!info.downloaded) return;
+    if (!info.downloaded) {
+        info.max_context_window = 0;
+        return;
+    }
+
+    // Dynamic-model backends (cloud, flm) supply metadata at runtime; their
+    // max_context_window is set by discovery and must not be zeroed here.
+    const auto* desc = backends::descriptor_for(info.recipe);
+    if (!(desc && desc->dynamic_models)) {
+        info.max_context_window = 0;
+    }
 
     // Per-backend metadata (GGUF arch/labels for llamacpp, config.json ctx for
     // flm, ...) is read by the backend's ops, not a recipe switchboard here.
