@@ -19,7 +19,7 @@ assert.deepEqual(
 const exported = {};
 Function('exports', 'require', compiled.outputText)(exported, require);
 const {
-  decodedTokensInSlot, getCacheTokenCount, isSlotProcessing, percentDigits, sampledSlotTps, selectGenerationTps, slotPromptTps, slotRequestId,
+  decodedTokensInSlot, getCacheTokenCount, isSlotCapableModel, isSlotProcessing, mostRecentSlotCapableModel, percentDigits, sampledSlotTps, selectGenerationTps, sessionTokenDelta, slotPromptTps, slotRequestId,
 } = exported;
 
 // Older schemas, then the current one that only reports n_prompt_tokens.
@@ -109,19 +109,30 @@ assert.equal(selectGenerationTps(0, quietStats, false, false), 0,
 assert.equal(selectGenerationTps(0, quietStats, true, false), 65,
   'a completed FLM request may be sampled once');
 
-// Protect the backend routing contract: FLM must not trigger a /slots request.
+// Slot polling follows a slot-capable model even when another backend is active.
 const hookSource = fs.readFileSync(path.resolve(__dirname, '../src/hooks/useMonitorData.ts'), 'utf8');
-const slotsGate = hookSource.match(/const supportsSlots = (Boolean\([\s\S]*?\n\s*\));/);
-assert.ok(slotsGate, 'monitor slot capability gate must be present');
-const supportsSlots = new Function('activeModel', `return ${slotsGate[1]};`);
 for (const recipe of ['llamacpp', 'vllm', 'strata', 'gufo']) {
-  assert.equal(supportsSlots({ recipe }), true, `${recipe} must poll slots`);
+  assert.equal(isSlotCapableModel({ recipe }), true, `${recipe} must poll slots`);
 }
 for (const model of [undefined, null, { recipe: 'flm' }, { recipe: 'whispercpp' }]) {
-  assert.equal(supportsSlots(model), false, 'unloaded and incompatible backends must not poll slots');
+  assert.equal(isSlotCapableModel(model), false, 'unloaded and incompatible backends must not poll slots');
 }
-assert.match(hookSource, /if \(supportsSlots\) \{[\s\S]*?const response = await api\.slots\(slotsAbortController\.signal\)/);
+const gufo = { model_name: 'gufo', recipe: 'gufo', last_use: 10, residency_class: 'standard' };
+const cloud = { model_name: 'cloud', recipe: 'cloud', last_use: 20, residency_class: 'standard' };
+assert.equal(mostRecentSlotCapableModel([gufo, cloud]), gufo,
+  'an unsupported active backend must not hide Gufo slots');
+const newerGufo = { ...gufo, last_use: 30 };
+assert.equal(mostRecentSlotCapableModel([gufo, newerGufo, cloud]), newerGufo);
+const helperGufo = { ...gufo, residency_class: 'routing_helper', last_use: 40 };
+assert.equal(mostRecentSlotCapableModel([gufo, helperGufo]), gufo,
+  'standard slot-capable backends take precedence over routing helpers');
+assert.equal(mostRecentSlotCapableModel([cloud]), undefined);
+assert.match(hookSource, /if \(pollSlots\) \{[\s\S]*?const response = await api\.slots\(slotsAbortController\.signal\)/);
 assert.match(hookSource, /selectGenerationTps\(aggTps, st, newCompletion, supportsSlots\)/);
+assert.match(hookSource, /sessionTokenDelta\(st, tokenBaselineRef\.current\)/);
+assert.match(hookSource, /slotPromptTps\(s\)/);
+assert.doesNotMatch(hookSource, /totalTokensGenerated\s*\+=/,
+  'session totals must come from /stats, not cumulative log values');
 assert.match(hookSource, /slotActive = isSlotProcessing\(s, slotTps\)/);
 assert.match(hookSource, /slotTps = 0;[\s\S]*?winMap\.set\(s\.id, samples\.slice\(-1\)\)/);
 assert.match(hookSource, /sampledSlotTps\(target\.tps, target\.isActive\)/);
@@ -151,5 +162,38 @@ assert.equal(slotPromptTps({
 assert.equal(slotPromptTps({
   n_prompt_tokens_processed: 800, prompt_ms: Infinity,
 }), 0, 'invalid native durations must not produce a rate');
+// Session token counters use server-lifetime totals as a baseline rather than
+// adding cumulative slot/log values repeatedly.
+const firstStats = { output_tokens_total: 100, prompt_tokens_total: 200, request_count_total: 4 };
+const firstDelta = sessionTokenDelta(firstStats, null);
+assert.deepEqual(firstDelta, {
+  baseline: { output: 100, prompt: 200, requests: 4 }, generated: 0, processed: 0,
+});
+const secondDelta = sessionTokenDelta(
+  { output_tokens_total: 140, prompt_tokens_total: 260, request_count_total: 5 },
+  firstDelta.baseline,
+);
+assert.equal(secondDelta.generated, 40);
+assert.equal(secondDelta.processed, 60);
+const unchangedDelta = sessionTokenDelta(
+  { output_tokens_total: 140, prompt_tokens_total: 260, request_count_total: 5 },
+  secondDelta.baseline,
+);
+assert.equal(unchangedDelta.generated, 40, 'unchanged totals must not be added again');
+assert.equal(unchangedDelta.processed, 60);
+const restartedDelta = sessionTokenDelta(
+  { output_tokens_total: 5, prompt_tokens_total: 10, request_count_total: 1 },
+  secondDelta.baseline,
+);
+assert.equal(restartedDelta.generated, 0, 'a server reset must start a new baseline');
+assert.equal(restartedDelta.processed, 0);
+const afterRestartDelta = sessionTokenDelta(
+  { output_tokens_total: 8, prompt_tokens_total: 18, request_count_total: 2 },
+  restartedDelta.baseline,
+);
+assert.equal(afterRestartDelta.generated, 3);
+assert.equal(afterRestartDelta.processed, 8);
+assert.equal(sessionTokenDelta({ output_tokens_total: 8 }, restartedDelta.baseline), null,
+  'missing totals must leave the previous counters unchanged');
 
 console.log('Monitor throughput regression checks passed.');

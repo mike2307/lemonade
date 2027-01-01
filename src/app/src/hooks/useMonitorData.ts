@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import api, { HealthData, StatsData, SystemStatsData, SlotData, LoadedModel, LogStreamHandle, friendlyErrorMessage } from '../api';
-import { decodedTokensInSlot, getCacheTokenCount, isSlotProcessing, sampledSlotTps, selectGenerationTps, slotPromptTps, slotRequestId } from '../features/monitor/throughput';
+import { decodedTokensInSlot, getCacheTokenCount, isSlotCapableModel, isSlotProcessing, mostRecentSlotCapableModel, sampledSlotTps, selectGenerationTps, sessionTokenDelta, slotPromptTps, slotRequestId } from '../features/monitor/throughput';
+import type { TokenCounterBaseline } from '../features/monitor/throughput';
 
 /* ── History ring buffer ───────────────────────────────────── */
 
@@ -121,6 +122,7 @@ export interface MonitorData {
   latestTps: number;
   latestPP: number;
   activeSlotCount: number;
+  activeParallelSlotCount: number;
   overallCacheUtil: number | null;
   hasGpu: boolean;
   hasNpu: boolean;
@@ -168,6 +170,7 @@ export function useMonitorData(isActive = true): MonitorData {
   const pollGenerationRef = useRef(0);
   const lastAppliedPollGenerationRef = useRef(0);
   const previousRequestCountRef = useRef<number | null>(null);
+  const tokenBaselineRef = useRef<TokenCounterBaseline | null>(null);
   const slotWindowRef = useRef(new Map<number, { ts: number; decoded: number; prompted: number }[]>());
   const targetAggRef = useRef({
     tps: 0, ppTps: 0,
@@ -272,19 +275,22 @@ export function useMonitorData(isActive = true): MonitorData {
         ? loaded.find(m => m.model_name === activeModelName)
         : undefined;
       // `/slots` returns 400 (and emits a server error log) when there is no
-      // active model. Gate the request on the active health entry rather than
-      // merely on stale/all-model metadata that can briefly outlive an unload.
-      const supportsSlots = Boolean(
-        activeModel && (activeModel.recipe === 'llamacpp' || activeModel.recipe === 'vllm' || activeModel.recipe === 'strata' || activeModel.recipe === 'gufo'),
-      );
-      let nextSlotsUnsupported = Boolean(activeModel);
+      // active model. Gate on health so stale metadata cannot trigger requests
+      // after an unload. Generation follows the active model; slot polling can
+      // fall back to the most recent slot-capable loaded model so an unsupported
+      // backend cannot hide another backend's parallel slot telemetry.
+      const supportsSlots = isSlotCapableModel(activeModel);
+      const pollSlots = supportsSlots || Boolean(mostRecentSlotCapableModel(loaded));
+      let nextSlotsUnsupported = Boolean(activeModel) || pollSlots;
       let nextSlotStatus = '';
-      if (activeModel && !supportsSlots) {
-        nextSlotStatus = 'Current backend does not expose llama.cpp/vLLM/Strata/Gufo slot telemetry.';
-      } else if (!activeModel) {
-        nextSlotStatus = 'Load a llama.cpp, vLLM, Strata or Gufo chat model to see slot telemetry.';
+      if (!pollSlots) {
+        if (activeModel) {
+          nextSlotStatus = 'Current backend does not expose llama.cpp/vLLM/Strata/Gufo slot telemetry.';
+        } else {
+          nextSlotStatus = 'Load a llama.cpp, vLLM, Strata or Gufo chat model to see slot telemetry.';
+        }
       }
-      if (supportsSlots) {
+      if (pollSlots) {
         const slotsAbortController = new AbortController();
         const slotsTimeout = setTimeout(() => slotsAbortController.abort(), POLL_INTERVAL);
         try {
@@ -306,7 +312,15 @@ export function useMonitorData(isActive = true): MonitorData {
       lastAppliedPollGenerationRef.current = pollGeneration;
       failureCountRef.current = 0;
       setHealth(h);
-      if (st) setStats(st);
+      if (st) {
+        setStats(st);
+        const tokenDelta = sessionTokenDelta(st, tokenBaselineRef.current);
+        if (tokenDelta) {
+          tokenBaselineRef.current = tokenDelta.baseline;
+          countersRef.current.totalTokensGenerated = tokenDelta.generated;
+          countersRef.current.totalPromptTokens = tokenDelta.processed;
+        }
+      }
       if (ss) setSysStats(ss);
       setSlotsUnsupported(nextSlotsUnsupported);
       setSlotStatus(nextSlotStatus);
@@ -469,9 +483,6 @@ export function useMonitorData(isActive = true): MonitorData {
           }
 
           const c = countersRef.current;
-          if (t.decoded != null && t.decoded > 0) {
-            c.totalTokensGenerated += t.decoded;
-          }
 
           if (now - lastLivePushRef.current < 1000) return;
           lastLivePushRef.current = now;
@@ -576,11 +587,12 @@ export function useMonitorData(isActive = true): MonitorData {
   const counters = countersRef.current;
   const latestTps = history.length > 0 ? history[history.length - 1].aggregateTps : 0;
   const latestPP = history.length > 0 ? history[history.length - 1].aggregatePromptTps : 0;
-  const activeSlotCount = Math.max(slots.filter(s => {
+  const activeParallelSlotCount = slots.filter(s => {
     const live = slotLive[s.id];
     const target = targetSlotRef.current.get(s.id);
     return live?.isActive || target?.isActive || s.is_processing;
-  }).length, targetAggRef.current.activeSlots);
+  }).length;
+  const activeSlotCount = Math.max(activeParallelSlotCount, targetAggRef.current.activeSlots);
   const totalCacheTokens = slots.reduce((a, s) => a + getCacheTokenCount(s), 0);
   const totalCtx = slots.reduce((a, s) => a + s.n_ctx, 0);
   const overallCacheUtil = totalCtx > 0 ? (totalCacheTokens / totalCtx) * 100 : null;
@@ -644,7 +656,7 @@ export function useMonitorData(isActive = true): MonitorData {
     // tick of the poll interval.
     refresh: poll,
     counters, getSlotTarget, loadedModels,
-    latestTps, latestPP, activeSlotCount, overallCacheUtil,
+    latestTps, latestPP, activeSlotCount, activeParallelSlotCount, overallCacheUtil,
     hasGpu, hasNpu, modelsByType,
     aggChartData, slotChartData, sysChartData, cacheChartData,
   };

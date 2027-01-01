@@ -137,6 +137,7 @@ function normalizeLoadedModel(model: unknown): LoadedModel | null {
     model_name: modelName,
     checkpoint: String(model.checkpoint || ''),
     recipe: String(model.recipe || ''),
+    ...(typeof model.residency_class === 'string' ? { residency_class: model.residency_class } : {}),
     device: String(model.device || ''),
     backend_url: String(model.backend_url || ''),
     pid: Number(model.pid || 0),
@@ -241,6 +242,7 @@ export interface LoadedModel {
   model_name: string;
   checkpoint: string;
   recipe: string;
+  residency_class?: string;
   device: string;
   backend_url: string;
   pid: number;
@@ -518,6 +520,8 @@ export interface StatsData {
   time_to_first_token: number;
   tokens_per_second: number;
   request_count_total?: number;
+  output_tokens_total?: number;
+  prompt_tokens_total?: number;
   decode_token_times: number[];
   prompt_tokens: number;
   live?: {

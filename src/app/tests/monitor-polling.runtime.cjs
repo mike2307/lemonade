@@ -407,6 +407,59 @@ const tests = [
     },
   },
   {
+    name: 'Monitor does not count other backends as active parallel slots',
+    async run() {
+      const activeStats = {
+        ...stats(1),
+        live: { active_requests: 2, estimated_tokens_per_second: 10 },
+      };
+      const idleSlot = {
+        ...slot(),
+        id: 1,
+        is_processing: false,
+        state: 'idle',
+        n_decoded: 0,
+      };
+      const monitor = createMonitorHarness({
+        healthValues: [health('llamacpp')],
+        statsValues: [activeStats],
+        slotsValues: [[slot(), idleSlot]],
+      });
+      try {
+        await monitor.mount();
+        const data = monitor.data();
+        assert.equal(data.activeParallelSlotCount, 1);
+        assert.equal(data.activeSlotCount, 2,
+          'the hero may show global streams, but the slot badge must stay backend-local');
+      } finally { monitor.dispose(); }
+    },
+  },
+  {
+    name: 'Monitor keeps slot telemetry when an unsupported model is active',
+    async run() {
+      const activeHealth = {
+        ...health('cloud'),
+        model_loaded: 'cloud-model',
+        all_models_loaded: [
+          { ...model('cloud'), model_name: 'cloud-model', last_use: 20 },
+          { ...model('gufo'), model_name: 'gufo-model', last_use: 10 },
+        ],
+      };
+      const monitor = createMonitorHarness({
+        healthValues: [activeHealth],
+        slotsValues: [[slot()]],
+      });
+      try {
+        await monitor.mount();
+        const data = monitor.data();
+        assert.equal(data.health.model_loaded, 'cloud-model');
+        assert.equal(data.slots.length, 1);
+        assert.equal(data.slotsUnsupported, false);
+        assert.equal(data.slotStatus, '');
+      } finally { monitor.dispose(); }
+    },
+  },
+  {
     name: 'Monitor ignores stale health failure after a newer success',
     async run() {
       const delayedHealth = deferred();

@@ -387,7 +387,7 @@ private:
 
     // Helper methods for multi-model management
     WrappedServer* find_server_by_model_name(const std::string& model_name) const;
-    WrappedServer* get_most_recent_server() const;
+    WrappedServer* get_most_recent_server(bool require_slots = false) const;
     void prune_unavailable_servers_locked();
     bool reload_model_after_watchdog_reset(const std::string& requested_model, const RecipeOptions& options, uint64_t failed_instance_id = 0);
     bool is_watchdog_reset_response(const json& response) const;
