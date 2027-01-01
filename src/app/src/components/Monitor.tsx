@@ -243,7 +243,7 @@ const Monitor: React.FC<MonitorProps> = ({ isActive }) => {
     health, stats, sysStats, systemInfo, slots, slotLive,
     lastError, slotsUnsupported, slotStatus, paused, setPaused,
     counters, getSlotTarget, loadedModels, refresh,
-    latestTps, latestPP, activeSlotCount, overallCacheUtil,
+    latestTps, latestPP, activeSlotCount, activeParallelSlotCount, overallCacheUtil,
     hasGpu, hasNpu, modelsByType,
     aggChartData, slotChartData, sysChartData, cacheChartData,
   } = useMonitorData(isActive);
@@ -397,7 +397,7 @@ const Monitor: React.FC<MonitorProps> = ({ isActive }) => {
           <div className="dash2-card">
             <h2 className="dash2-card__h">
               {t('Parallel Slots')}
-              <span className="dash2-card__badge">{t('{active} / {total} active', { active: activeSlotCount, total: slots.length })}</span>
+              <span className="dash2-card__badge">{t('{active} / {total} active', { active: activeParallelSlotCount, total: slots.length })}</span>
             </h2>
             <SmoothChart
               data={slotChartData}

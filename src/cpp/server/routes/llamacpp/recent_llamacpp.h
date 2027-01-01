@@ -12,8 +12,8 @@
 
 namespace lemon {
 
-// Slots and tokenize act on the most recently used model's server rather than on a
-// named model, so they reach it the same way and fail the same way.
+// Slots act on the most recently used slot-capable server, while tokenize acts on
+// the most recently used model's server. Neither takes a named model directly.
 class RecentLlamaCpp {
 public:
     // Writes call()'s response, or the error when no model is loaded, Router finds none

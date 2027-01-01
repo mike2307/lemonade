@@ -213,12 +213,13 @@ std::optional<ModelInfo> Router::try_get_model_info(const std::string& model_nam
     }
 }
 
-WrappedServer* Router::get_most_recent_server() const {
-    auto most_recent_in_class = [this](ResidencyClass residency_class) {
+WrappedServer* Router::get_most_recent_server(bool require_slots) const {
+    auto most_recent_in_class = [this, require_slots](ResidencyClass residency_class) {
         WrappedServer* most_recent = nullptr;
         for (const auto& server : loaded_servers_) {
             if (!server->is_backend_alive() ||
-                server->get_residency_class() != residency_class) {
+                server->get_residency_class() != residency_class ||
+                (require_slots && !dynamic_cast<ISlotsServer*>(server.get()))) {
                 continue;
             }
             if (!most_recent ||
@@ -2513,11 +2514,16 @@ json Router::get_slots() {
     {
         std::unique_lock<std::mutex> lock(load_mutex_);
         wait_for_slot_clearance(lock);
-        server = get_most_recent_server();
+        server = get_most_recent_server(true);
         if (!server) {
-            return ErrorResponse::from_exception(
-                ModelNotLoadedException("No models loaded")
-            );
+            // Preserve the unsupported-operation error for deployments with
+            // loaded models that simply do not implement slots.
+            server = get_most_recent_server();
+            if (!server) {
+                return ErrorResponse::from_exception(
+                    ModelNotLoadedException("No models loaded")
+                );
+            }
         }
 
         // Check if server supports slots capability
@@ -2528,11 +2534,11 @@ json Router::get_slots() {
             );
         }
 
-        // Mark as busy and update access time
+        // Mark as busy without changing the most-recent model: reading slots is
+        // telemetry, not inference, and must not redirect subsequent requests.
         if (!server->acquire_for_inference()) {
             return ErrorResponse::from_exception(ModelNotLoadedException("No models loaded"));
         }
-        server->update_access_time();
     } // Lock released here
 
     // Execute without holding lock (but busy flag prevents eviction)

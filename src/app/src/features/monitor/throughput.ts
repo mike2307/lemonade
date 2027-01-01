@@ -1,4 +1,4 @@
-import type { SlotData, StatsData } from '../../api';
+import type { LoadedModel, SlotData, StatsData } from '../../api';
 
 /** llama.cpp has shipped flat, object, and array-shaped next_token fields. */
 export function decodedTokensInSlot(slot: SlotData): number {
@@ -26,6 +26,23 @@ export function getCacheTokenCount(slot: SlotData): number {
   if (typeof slot.cache_tokens === 'number') return slot.cache_tokens;
   if (Array.isArray(slot.cache_tokens)) return slot.cache_tokens.length;
   return slot.n_prompt_tokens || 0;
+}
+
+const SLOT_CAPABLE_RECIPES = new Set(['llamacpp', 'vllm', 'strata', 'gufo']);
+
+export function isSlotCapableModel(model: { recipe?: string } | null | undefined): boolean {
+  return typeof model?.recipe === 'string' && SLOT_CAPABLE_RECIPES.has(model.recipe);
+}
+
+/** Select the same slot-capable backend that Router::get_slots() prefers. */
+export function mostRecentSlotCapableModel(models: readonly LoadedModel[]): LoadedModel | undefined {
+  const candidates = models.filter(model => isSlotCapableModel(model));
+  const standard = candidates.filter(model => model.residency_class !== 'routing_helper');
+  const pool = standard.length > 0 ? standard : candidates;
+  return pool.reduce<LoadedModel | undefined>((latest, model) => {
+    if (!latest || (model.last_use ?? 0) > (latest.last_use ?? 0)) return model;
+    return latest;
+  }, undefined);
 }
 
 /** Large context windows put real usage below 0.5%, which must not read as empty. */
@@ -62,6 +79,50 @@ export function slotPromptTps(slot: SlotData): number {
   const processed = positiveNumber(slot.n_prompt_tokens_processed);
   const promptMs = positiveNumber(slot.prompt_ms);
   return processed > 0 && promptMs > 0 ? processed * 1000 / promptMs : 0;
+}
+
+export interface TokenCounterBaseline {
+  output: number;
+  prompt: number;
+  requests: number | null;
+}
+
+export interface SessionTokenDelta {
+  baseline: TokenCounterBaseline;
+  generated: number;
+  processed: number;
+}
+
+function total(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/**
+ * Convert server-lifetime token totals into totals for this Monitor session.
+ * The first valid snapshot is only a baseline; later snapshots are deltas from
+ * that baseline. A reset of the server counters starts a new baseline. The
+ * processed value is the cumulative prompt count, including cached tokens.
+ */
+export function sessionTokenDelta(
+  stats: StatsData,
+  baseline: TokenCounterBaseline | null,
+): SessionTokenDelta | null {
+  const output = total(stats.output_tokens_total);
+  const prompt = total(stats.prompt_tokens_total);
+  if (output === null || prompt === null) return null;
+
+  const requests = total(stats.request_count_total);
+  const current: TokenCounterBaseline = { output, prompt, requests };
+  if (!baseline || output < baseline.output || prompt < baseline.prompt ||
+      (requests !== null && baseline.requests !== null && requests < baseline.requests)) {
+    return { baseline: current, generated: 0, processed: 0 };
+  }
+
+  return {
+    baseline,
+    generated: output - baseline.output,
+    processed: prompt - baseline.prompt,
+  };
 }
 
 /**
